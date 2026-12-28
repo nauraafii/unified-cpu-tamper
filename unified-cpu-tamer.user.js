@@ -20,55 +20,22 @@
 // @allFrames           true
 // ==/UserScript==
 
-/*
- * MIT License
- *
- * Adapted and unified from MIT-licensed userscripts by CY Fung:
- * - YouTube CPU Tamer by AnimationFrame (v2026.10.05.0)
- * - Web CPU Tamer (v2026.100.0)
- *
- * Architecture & Key Engineering Notes:
- * 1. Dual-Mode Dispatch:
- *    - YouTube hosts with WebGL acceleration run a playback-aware scheduler
- *      that aligns high-frequency timers to animation frames only during active
- *      media playback (`timeupdate` within PLAYBACK_ACTIVE_WINDOW_MS).
- *    - All other sites (and YouTube when WebGL is unavailable) run a generic
- *      MessageChannel + MutationObserver micro-scheduler.
- * 2. Reliability & Efficiency Improvements:
- *    - Shares the `nzsxclvflluv` mutex key and exits silently on duplicate runs.
- *    - Immediately releases the WebGL probe context via `WEBGL_lose_context`.
- *    - Uses an on-demand fallback watchdog timer (0 idle wakeups/sec).
- *    - Always clears native timer IDs alongside deferred execution markers.
- * 3. Tradeoff Notice:
- *    - Wrapped timers alter native chained-timer nesting and rAF timestamp
- *      grouping. Add domain-specific exclusions in Tampermonkey if an
- *      interactive web app (e.g. game or audio/video editor) requires raw timing.
- */
-
+// Adapted from CY Fung's MIT-licensed YouTube CPU Tamer & Web CPU Tamer.
 ((nativeTimers) => {
   'use strict';
 
-  // =========================================================================
-  // Constants & Environment Detection
-  // =========================================================================
-
-  /** External compatibility keys preserved for cross-script / cross-frame coordination */
+  // Cross-script / cross-frame compatibility keys
   const MUTEX_KEY = 'nzsxclvflluv';
   const CLEAN_IFRAME_ID = 'vanillajs-iframe-v1';
   const FRAME_SIGNAL_ID = 'a-f';
   const PLAYBACK_TS_KEY = '__j6YiAc__';
 
-  /** Scheduling & lifecycle timing constants */
   const PLAYBACK_ACTIVE_WINDOW_MS = 800;
   const WATCHDOG_TIMEOUT_MS = 150;
   const CLEAN_CONTEXT_MAX_RETRIES = 16;
   const IFRAME_CLEANUP_DELAY_MS = 200;
 
-  /**
-   * Fractional sub-millisecond epsilon for WebIDL `long` timeout coercion.
-   * Prevents content-blocker `adjustSetTimeout` scriptlets from misidentifying
-   * wrapper timers while WebIDL truncates the fractional part back to integer.
-   */
+  // Sub-ms epsilon avoids content-blocker adjustSetTimeout matching
   const DELAY_EPSILON = 2 ** -26;
 
   const [
@@ -101,27 +68,14 @@
   if (targetWin[MUTEX_KEY]) return;
   targetWin[MUTEX_KEY] = true;
 
-  /** @type {globalThis.PromiseConstructor} */
   const NativePromise = (async () => {})().constructor;
 
-  /**
-   * Rethrows callback errors asynchronously to avoid unhandled rejection noise
-   * while preserving normal browser error reporting.
-   *
-   * @param {unknown} err
-   */
   function rethrowAsync(err) {
     nativeQueueMicrotask(() => {
       throw err;
     });
   }
 
-  /**
-   * Installs wrapped timer functions into MAIN_WORLD or across Firefox's
-   * content-script Xray boundary via `exportFunction`.
-   *
-   * @param {Record<string, Function>} timerMap
-   */
   function installTimerFunctions(timerMap) {
     for (const [name, fn] of Object.entries(timerMap)) {
       if (isContentScript && typeof exportFunction === 'function') {
@@ -132,7 +86,6 @@
     }
   }
 
-  /** @returns {boolean} */
   function isYouTubeTarget() {
     const host = location.hostname;
     if (host === 'www.youtube.com' || host === 'music.youtube.com') return true;
@@ -140,7 +93,6 @@
     return false;
   }
 
-  /** @returns {boolean} */
   function hasGPUAcceleration() {
     try {
       const canvas = document.createElement('canvas');
@@ -154,13 +106,9 @@
     }
   }
 
-  // =========================================================================
-  // Mode A: Generic Web CPU Tamer (MessageChannel + MutationObserver)
-  // =========================================================================
-
+  // Mode A: generic web scheduler
   function runWebCPUTamer() {
     let resolveTurn = () => {};
-    /** @type {Promise<void>} */
     let currentTurnPromise;
 
     const resetTurnPromise = () => {
@@ -172,7 +120,6 @@
 
     const sentinelComment = document.createComment('--WebCPUTamer--');
     let toggleCounter = 0;
-    /** @type {Promise<void> | null} */
     let scheduledTurnPromise = null;
 
     function triggerTurnSignal() {
@@ -192,7 +139,6 @@
       }
     }
 
-    /** @returns {{ currentTime: number }} */
     function resolveTimeline() {
       let candidate;
       if (typeof DocumentTimeline === 'function') {
@@ -211,9 +157,7 @@
             }
           }
           candidate = new AnimationCtor().timeline;
-        } catch {
-          // Fall back to MonotonicTimeline
-        }
+        } catch {}
       }
       if (!candidate || typeof candidate.currentTime !== 'number' || !Number.isFinite(candidate.currentTime)) {
         return new MonotonicTimeline();
@@ -236,14 +180,11 @@
     observer.observe(sentinelComment, { characterData: true });
     observer = null;
 
-    /** @type {Set<number>} */
     const activeTimeouts = new Set();
-    /** @type {Set<number>} */
     const activeRafIds = new Set();
     activeTimeouts.add = activeRafIds.add = Set.prototype.add;
     activeTimeouts.delete = activeRafIds.delete = Set.prototype.delete;
 
-    /** @param {number} timerId */
     const deferTimerTask = async (timerId) => {
       activeTimeouts.add(timerId);
       if (scheduledTurnPromise !== currentTurnPromise) nativeQueueMicrotask(triggerTurnSignal);
@@ -252,10 +193,6 @@
       await currentTurnPromise;
     };
 
-    /**
-     * @param {number} rafId
-     * @param {Promise<void>} pendingTurn
-     */
     const deferRafTask = async (rafId, pendingTurn) => {
       activeRafIds.add(rafId);
       await pendingTurn;
@@ -342,10 +279,7 @@
     });
   }
 
-  // =========================================================================
-  // Mode B: YouTube Playback-Aware AnimationFrame Tamer
-  // =========================================================================
-
+  // Mode B: YouTube playback-aware AnimationFrame scheduler
   function runYouTubeAnimationFrameTamer() {
     const DeferredPromise = (() => {
       let resolveFn;
@@ -384,16 +318,10 @@
       if (topWin && topWin[PLAYBACK_TS_KEY] >= 1) {
         playbackHostWindow = topWin;
       }
-    } catch {
-      // Cross-origin parent frame; keep local window reference
-    }
+    } catch {}
 
     const bindTarget = isContentScript ? window : targetWin;
 
-    /**
-     * Acquires pristine timer functions from an isolated same-origin sandboxed
-     * iframe to avoid inheriting YouTube's internal monkey-patches.
-     */
     const acquireCleanContext = async () => {
       let scheduleIframeCleanup = null;
       try {
@@ -403,7 +331,7 @@
         if (!frame) {
           frame = document.createElement('iframe');
           frame.id = CLEAN_IFRAME_ID;
-          // Work around a Chromium/Brave crash with empty sandboxed iframes
+          // Avoids empty sandboxed iframe crash in Chromium/Brave
           const blobURL =
             typeof webkitCancelAnimationFrame === 'function' && typeof kagi === 'undefined'
               ? (frame.src = URL.createObjectURL(new Blob([], { type: 'text/html' })))
@@ -481,11 +409,8 @@
         clearInterval: nativeClearInterval,
       };
 
-      /** @type {(() => void) | null} */
       let pendingFrameResolve = null;
-      /** @type {number | null} */
       let watchdogTimerId = null;
-      /** @type {number | null} */
       let pendingRafId = null;
 
       const frameSignalNode = document.createElementNS('http://www.w3.org/2000/svg', 'axxframe');
@@ -544,7 +469,7 @@
         }
       }
 
-      // On-demand frame waiter with bounded fallback watchdog (0 idle wakeups/sec)
+      // On-demand frame waiter with fallback watchdog
       const awaitNextFrame = (resolve) => {
         if (watchdogTimerId !== null) {
           rawClearTimeout(watchdogTimerId);
@@ -563,9 +488,7 @@
         }
       };
 
-      /** @type {any} */
       let primaryFrameGate = { resolved: true };
-      /** @type {any} */
       let secondaryFrameGate = { resolved: true };
       let frameSequence = 0;
 
@@ -577,12 +500,6 @@
         return seq;
       };
 
-      /**
-       * Serializes throttled timers onto two alternating animation-frame gates
-       * so bursts coalesce cleanly without starving subsequent ticks.
-       *
-       * @returns {Promise<number>}
-       */
       const awaitFrameGate = async () => {
         const pendingPrimary = !primaryFrameGate.resolved ? primaryFrameGate : null;
         const pendingSecondary = !secondaryFrameGate.resolved ? secondaryFrameGate : null;
@@ -603,16 +520,10 @@
         return seq;
       };
 
-      /** @type {Set<number>} */
       const activeTimers = new Set();
       activeTimers.delete = Set.prototype.delete;
       activeTimers.add = Set.prototype.add;
 
-      /**
-       * @param {Function} callback
-       * @param {unknown[]} cbArgs
-       * @param {{ lastRunAt: number, timerId: number, lastFrameSeq: number }} state
-       */
       const executeThrottledTimer = async (callback, cbArgs, state) => {
         try {
           const now = Date.now();
@@ -643,7 +554,7 @@
         };
       };
 
-      // Clear both the deferred execution marker and the underlying native timer ID
+      // Clear both deferred state and native timer
       const createClearWrapper = (clearNative) => {
         return function (timerId) {
           if (timerId) {
@@ -663,9 +574,7 @@
         wrappedSetInterval.toString = rawSetInterval.toString.bind(rawSetInterval);
         wrappedClearTimeout.toString = rawClearTimeout.toString.bind(rawClearTimeout);
         wrappedClearInterval.toString = rawClearInterval.toString.bind(rawClearInterval);
-      } catch {
-        // Ignore non-configurable toString environments
-      }
+      } catch {}
 
       installTimerFunctions({
         setTimeout: wrappedSetTimeout,
@@ -675,10 +584,6 @@
       });
     });
   }
-
-  // =========================================================================
-  // Entrypoint Dispatch
-  // =========================================================================
 
   if (isYouTubeTarget() && hasGPUAcceleration()) {
     runYouTubeAnimationFrameTamer();
