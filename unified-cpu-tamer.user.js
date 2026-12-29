@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name                Unified CPU Tamer
 // @namespace           https://github.com/nauraafii/unified-cpu-tamper
-// @version             1.1.0
-// @description         Reduces browser CPU and power overhead via dual-mode timer scheduling: playback-aware AnimationFrame throttling on YouTube and lightweight MessageChannel micro-scheduling on all other sites.
+// @version             1.2.0
+// @description         Batches sustained fast intervals on demand and paces recursive YouTube timers during playback. Preserves native animation frames.
 // @author              nauraafii (adapted from CY Fung's CPU Tamers)
 // @license             MIT
 // @homepageURL         https://github.com/nauraafii/unified-cpu-tamper
@@ -21,31 +21,24 @@
 // ==/UserScript==
 
 // Adapted from CY Fung's MIT-licensed YouTube CPU Tamer & Web CPU Tamer.
-((nativeTimers) => {
+((nativeApi) => {
   'use strict';
 
   // Cross-script / cross-frame compatibility keys
   const MUTEX_KEY = 'nzsxclvflluv';
   const CLEAN_IFRAME_ID = 'vanillajs-iframe-v1';
-  const FRAME_SIGNAL_ID = 'a-f';
   const PLAYBACK_TS_KEY = '__j6YiAc__';
 
   const PLAYBACK_ACTIVE_WINDOW_MS = 800;
   const WATCHDOG_TIMEOUT_MS = 150;
+  const FRAME_BACKOFF_MS = 5000;
   const CLEAN_CONTEXT_MAX_RETRIES = 16;
   const IFRAME_CLEANUP_DELAY_MS = 200;
 
-  // Sub-ms epsilon avoids content-blocker adjustSetTimeout matching
-  const DELAY_EPSILON = 2 ** -26;
-
-  const [
-    nativeSetTimeout,
-    nativeSetInterval,
-    nativeRequestAnimationFrame,
-    nativeClearTimeout,
-    nativeClearInterval,
-    nativeCancelAnimationFrame,
-  ] = nativeTimers;
+  const WEB_INTERVAL_MS = 8;
+  const PLAYBACK_INTERVAL_MS = 16;
+  const RAPID_REPEATS = 5;
+  const INPUT_GRACE_MS = 200;
 
   const nativeQueueMicrotask = queueMicrotask;
   const reflectApply = Reflect.apply;
@@ -106,209 +99,151 @@
     }
   }
 
-  // Mode A: generic web scheduler
-  function runWebCPUTamer() {
-    let resolveTurn = () => {};
-    let currentTurnPromise;
-
-    const resetTurnPromise = () => {
-      currentTurnPromise = new NativePromise((resolve) => {
-        resolveTurn = resolve;
-      });
-    };
-    resetTurnPromise();
-
-    const sentinelComment = document.createComment('--WebCPUTamer--');
-    let toggleCounter = 0;
-    let scheduledTurnPromise = null;
-
-    function triggerTurnSignal() {
-      if (scheduledTurnPromise !== currentTurnPromise) {
-        scheduledTurnPromise = currentTurnPromise;
-        toggleCounter = (toggleCounter & 7) + 1;
-        sentinelComment.data = toggleCounter & 1 ? '++WebCPUTamer++' : '--WebCPUTamer--';
-      }
-    }
-
-    class MonotonicTimeline {
-      constructor() {
-        this.startTime = performance.now();
-      }
-      get currentTime() {
-        return performance.now() - this.startTime;
-      }
-    }
-
-    function resolveTimeline() {
-      let candidate;
-      if (typeof DocumentTimeline === 'function') {
-        candidate = new DocumentTimeline();
-      } else if (typeof Animation === 'function') {
-        let AnimationCtor = Animation;
-        let rootEl = document.documentElement;
-        try {
-          if (rootEl) {
-            let anim = rootEl.animate(null);
-            if (typeof (anim || 0) === 'object' && '_animation' in anim && anim.constructor === Object) {
-              anim = anim._animation;
-            }
-            if (typeof (anim || 0) === 'object' && 'timeline' in anim && typeof anim.constructor === 'function') {
-              AnimationCtor = anim.constructor;
-            }
-          }
-          candidate = new AnimationCtor().timeline;
-        } catch {}
-      }
-      if (!candidate || typeof candidate.currentTime !== 'number' || !Number.isFinite(candidate.currentTime)) {
-        return new MonotonicTimeline();
-      }
-      return candidate;
-    }
-
-    const timeline = resolveTimeline();
-
-    let { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => {
-      resolveTurn();
-      resetTurnPromise();
-    };
-    const postTurnMessage = port2.postMessage.bind(port2);
-    port1 = null;
-    port2 = null;
-
-    let observer = new MutationObserver(() => postTurnMessage(true));
-    observer.observe(sentinelComment, { characterData: true });
-    observer = null;
-
-    const activeTimeouts = new Set();
-    const activeRafIds = new Set();
-    activeTimeouts.add = activeRafIds.add = Set.prototype.add;
-    activeTimeouts.delete = activeRafIds.delete = Set.prototype.delete;
-
-    const deferTimerTask = async (timerId) => {
-      activeTimeouts.add(timerId);
-      if (scheduledTurnPromise !== currentTurnPromise) nativeQueueMicrotask(triggerTurnSignal);
-      await currentTurnPromise;
-      if (scheduledTurnPromise !== currentTurnPromise) nativeQueueMicrotask(triggerTurnSignal);
-      await currentTurnPromise;
-    };
-
-    const deferRafTask = async (rafId, pendingTurn) => {
-      activeRafIds.add(rafId);
-      await pendingTurn;
-    };
-
-    const wrappedSetTimeout = function (callback, delay = void 0, ...args) {
-      if (typeof callback !== 'function') return reflectApply(nativeSetTimeout, this, arguments);
-      let timerId;
-      const runner = function (...cbArgs) {
-        const thisArg = this;
-        deferTimerTask(timerId)
-          .then(() => {
-            if (activeTimeouts.delete(timerId)) reflectApply(callback, thisArg, cbArgs);
-          })
-          .catch(rethrowAsync);
-      };
-      let normalizedDelay = +delay;
-      if (normalizedDelay >= 1) normalizedDelay -= -DELAY_EPSILON;
-      timerId = nativeSetTimeout(runner, normalizedDelay, ...args);
-      return timerId;
-    };
-
-    const wrappedSetInterval = function (callback, delay = void 0, ...args) {
-      if (typeof callback !== 'function') return reflectApply(nativeSetInterval, this, arguments);
-      let timerId;
-      const runner = function (...cbArgs) {
-        const thisArg = this;
-        deferTimerTask(timerId)
-          .then(() => {
-            if (activeTimeouts.delete(timerId)) reflectApply(callback, thisArg, cbArgs);
-          })
-          .catch(rethrowAsync);
-      };
-      let normalizedDelay = +delay;
-      if (normalizedDelay >= 1) normalizedDelay -= -DELAY_EPSILON;
-      timerId = nativeSetInterval(runner, normalizedDelay, ...args);
-      return timerId;
-    };
-
-    const wrappedClearTimeout = function (timerId) {
-      activeTimeouts.delete(timerId);
-      return nativeClearTimeout(timerId);
-    };
-
-    const wrappedClearInterval = function (timerId) {
-      activeTimeouts.delete(timerId);
-      return nativeClearInterval(timerId);
-    };
-
-    const wrappedRequestAnimationFrame = function (callback) {
-      if (typeof callback !== 'function') {
-        return reflectApply(nativeRequestAnimationFrame, this, arguments);
-      }
-      let rafId;
-      const capturedTurn = currentTurnPromise;
-      const runner = function () {
-        const cbArgs = arguments;
-        const thisArg = this;
-        const startTime = timeline.currentTime;
-        deferRafTask(rafId, capturedTurn)
-          .then(() => {
-            cbArgs[0] = cbArgs[0] - (startTime - timeline.currentTime) || cbArgs[0];
-            if (activeRafIds.delete(rafId)) reflectApply(callback, thisArg, cbArgs);
-          })
-          .catch(rethrowAsync);
-      };
-      if (scheduledTurnPromise !== currentTurnPromise) nativeQueueMicrotask(triggerTurnSignal);
-      rafId = nativeRequestAnimationFrame(runner);
-      return rafId;
-    };
-
-    const wrappedCancelAnimationFrame = function (rafId) {
-      activeRafIds.delete(rafId);
-      return nativeCancelAnimationFrame(rafId);
-    };
-
-    installTimerFunctions({
-      setTimeout: wrappedSetTimeout,
-      setInterval: wrappedSetInterval,
-      clearTimeout: wrappedClearTimeout,
-      clearInterval: wrappedClearInterval,
-      requestAnimationFrame: wrappedRequestAnimationFrame,
-      cancelAnimationFrame: wrappedCancelAnimationFrame,
-    });
+  // Short numeric delays only. Let the browser handle strings, objects and
+  // other conversions exactly once, including Trusted Types enforcement.
+  function isFastTimer(callback, delay, limit) {
+    return typeof callback === 'function' &&
+      (delay === undefined || (typeof delay === 'number' && delay >= 0 && delay < limit));
   }
 
-  // Mode B: YouTube playback-aware AnimationFrame scheduler
-  function runYouTubeAnimationFrameTamer() {
-    const DeferredPromise = (() => {
-      let resolveFn;
-      let rejectFn;
-      const initializer = (resolve, reject) => {
-        resolveFn = resolve;
-        rejectFn = reject;
-      };
-      return class DeferredPromise extends NativePromise {
-        constructor(executor = initializer) {
-          super(executor);
-          if (executor === initializer) {
-            this.resolve = resolveFn;
-            this.reject = rejectFn;
-          }
-        }
-      };
-    })();
+  function installScheduler(api, playbackActive) {
+    const {
+      setTimeout: rawTimeout, setInterval: rawInterval,
+      clearTimeout: clearTimeoutNative, clearInterval: clearIntervalNative,
+      requestAnimationFrame: requestFrame, cancelAnimationFrame: cancelFrame,
+    } = api;
+    const limit = playbackActive ? PLAYBACK_INTERVAL_MS : WEB_INTERVAL_MS;
+    let inputUntil = 0;
+    let retryFramesAt = 0;
+    const onInput = () => { inputUntil = performance.now() + INPUT_GRACE_MS; };
+    for (const type of ['pointerdown', 'keydown', 'wheel', 'scroll', 'touchstart']) {
+      document.addEventListener(type, onInput, { capture: true, passive: true });
+    }
 
+    document.addEventListener('pointermove', (event) => {
+      if (event.buttons) onInput();
+    }, { capture: true, passive: true });
+
+    function canBatch(now) {
+      return now >= inputUntil && now >= retryFramesAt && !document.hidden && !document.pictureInPictureElement &&
+        (!playbackActive || playbackActive());
+    }
+
+    // Keep one entry per interval. Deleting before invocation lets callbacks
+    // clear themselves or another interval that is still awaiting this frame.
+    const pending = new Map();
+    let frame = null;
+    let watchdog = null;
+
+    function stopWaiting() {
+      if (frame !== null) cancelFrame(frame);
+      if (watchdog !== null) clearTimeoutNative(watchdog);
+      frame = watchdog = null;
+    }
+
+    function flush() {
+      stopWaiting();
+      for (const [id, run] of pending) {
+        pending.delete(id);
+        try {
+          run();
+        } catch (err) {
+          rethrowAsync(err);
+        }
+      }
+    }
+
+    function onWatchdog() {
+      // A CSS-hidden embed can report visible while its frames are suspended.
+      retryFramesAt = performance.now() + FRAME_BACKOFF_MS;
+      flush();
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && pending.size) flush();
+    });
+
+    function forget(id) {
+      if (pending.delete(id) && pending.size === 0) stopWaiting();
+    }
+
+    function wrapClear(clearNative) {
+      return function (id) {
+        // Browser timers share a signed long ID space across both clear APIs.
+        const key = +id | 0;
+        forget(key);
+        clearNative(key);
+      };
+    }
+
+    function setInterval(callback, delay = undefined, ...args) {
+      if (!isFastTimer(callback, delay, limit)) return reflectApply(rawInterval, this, arguments);
+      let last = -Infinity;
+      let streak = 0;
+      const run = () => reflectApply(callback, targetWin, args);
+      const id = rawInterval(() => {
+        const now = performance.now();
+        streak = now - last < limit ? streak + 1 : 0;
+        last = now;
+        if ((streak < RAPID_REPEATS && !pending.has(id)) || !canBatch(now)) {
+          forget(id);
+          run();
+          return;
+        }
+        if (pending.has(id)) return;
+        pending.set(id, run);
+        if (frame === null) {
+          frame = requestFrame(flush);
+          watchdog = rawTimeout(onWatchdog, WATCHDOG_TIMEOUT_MS);
+        }
+      }, delay);
+      return id;
+    }
+
+    const wrappers = {
+      setInterval,
+      clearTimeout: wrapClear(clearTimeoutNative),
+      clearInterval: wrapClear(clearIntervalNative),
+    };
+
+    if (playbackActive) {
+      // A new ID is allocated on each recursion. Track only synchronous
+      // self-rescheduling, never independent uses of the same callback.
+      let currentCallback = null;
+      let depth = 0;
+      wrappers.setTimeout = function setTimeout(callback, delay = undefined, ...args) {
+        if (!isFastTimer(callback, delay, limit)) return reflectApply(rawTimeout, this, arguments);
+        const repeats = callback === currentCallback ? depth + 1 : 0;
+        const wait = repeats >= RAPID_REPEATS && canBatch(performance.now()) ? limit : delay;
+        return rawTimeout(() => {
+          const previous = currentCallback;
+          const previousDepth = depth;
+          currentCallback = callback;
+          depth = repeats;
+          try {
+            reflectApply(callback, targetWin, args);
+          } finally {
+            currentCallback = previous;
+            depth = previousDepth;
+          }
+        }, wait);
+      };
+    }
+    installTimerFunctions(wrappers);
+  }
+
+  function runYouTubeAnimationFrameTamer() {
     let playbackHostWindow = targetWin;
     targetWin[PLAYBACK_TS_KEY] = 1;
 
-    document.addEventListener(
-      'timeupdate',
-      () => {
-        targetWin[PLAYBACK_TS_KEY] = Date.now();
-      },
-      true
-    );
+    function updatePlayback({ target, type }) {
+      const stopped = type === 'pause' || type === 'ended' || type === 'emptied' ||
+        target.paused || target.ended;
+      targetWin[PLAYBACK_TS_KEY] = stopped ? 1 : Date.now();
+    }
+    for (const type of ['playing', 'timeupdate', 'pause', 'ended', 'emptied']) {
+      document.addEventListener(type, updatePlayback, true);
+    }
 
     try {
       const topWin =
@@ -342,7 +277,7 @@
           container.appendChild(frame);
 
           while (!document.documentElement && retries-- > 0) {
-            await new NativePromise(nativeRequestAnimationFrame);
+            await new NativePromise(nativeApi.requestAnimationFrame);
           }
           const root = document.documentElement;
           if (!root) return null;
@@ -366,7 +301,7 @@
 
         retries = CLEAN_CONTEXT_MAX_RETRIES;
         while (!frame.contentWindow && retries-- > 0) {
-          await new NativePromise(nativeRequestAnimationFrame);
+          await new NativePromise(nativeApi.requestAnimationFrame);
         }
         const frameWin = frame.contentWindow;
         if (!frameWin) {
@@ -393,208 +328,27 @@
     };
 
     acquireCleanContext().then((ctx) => {
-      const {
-        requestAnimationFrame: rawRAF,
-        cancelAnimationFrame: rawCAF,
-        setTimeout: rawSetTimeout,
-        setInterval: rawSetInterval,
-        clearTimeout: rawClearTimeout,
-        clearInterval: rawClearInterval,
-      } = ctx || {
-        requestAnimationFrame: nativeRequestAnimationFrame,
-        cancelAnimationFrame: nativeCancelAnimationFrame,
-        setTimeout: nativeSetTimeout,
-        setInterval: nativeSetInterval,
-        clearTimeout: nativeClearTimeout,
-        clearInterval: nativeClearInterval,
-      };
-
-      let pendingFrameResolve = null;
-      let watchdogTimerId = null;
-      let pendingRafId = null;
-
-      const frameSignalNode = document.createElementNS('http://www.w3.org/2000/svg', 'axxframe');
-      const supportsAnimationSignal = 'onanimationiteration' in frameSignalNode;
-
-      const flushPendingFrame = () => {
-        if (watchdogTimerId !== null) {
-          rawClearTimeout(watchdogTimerId);
-          watchdogTimerId = null;
-        }
-        if (pendingRafId !== null) {
-          rawCAF(pendingRafId);
-          pendingRafId = null;
-        }
-        if (supportsAnimationSignal) {
-          frameSignalNode.onanimationiteration = null;
-        }
-        const resolveFn = pendingFrameResolve;
-        pendingFrameResolve = null;
-        if (resolveFn) resolveFn();
-      };
-
-      const FRAME_SIGNAL_CSS = `
-        @keyframes aF1{0%{order:0}100%{order:1}}
-        #${FRAME_SIGNAL_ID}[id]{
-          visibility:collapse!important;position:fixed!important;display:block!important;top:-100px!important;
-          left:-100px!important;margin:0!important;padding:0!important;outline:0!important;border:0!important;
-          z-index:-1!important;width:0!important;height:0!important;contain:strict!important;pointer-events:none!important;
-          animation:1ms steps(2,jump-none) 0ms infinite alternate forwards running aF1!important
-        }
-      `;
-
-      let cssSignalReady = false;
-      if (supportsAnimationSignal && document.documentElement) {
+      installScheduler(ctx || nativeApi, () => {
         try {
-          frameSignalNode.id = FRAME_SIGNAL_ID;
-          frameSignalNode.onanimationiteration = null;
-          if (!document.getElementById(FRAME_SIGNAL_ID)) {
-            if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document) {
-              const sheet = new CSSStyleSheet();
-              sheet.replaceSync(FRAME_SIGNAL_CSS);
-              document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-            } else {
-              const style = document.createElement('style');
-              style.textContent = FRAME_SIGNAL_CSS;
-              (document.head || document.documentElement).appendChild(style);
-            }
-            document.documentElement.insertBefore(
-              frameSignalNode,
-              document.documentElement.firstChild
-            );
-          }
-          cssSignalReady = frameSignalNode.isConnected;
+          return Date.now() - playbackHostWindow[PLAYBACK_TS_KEY] < PLAYBACK_ACTIVE_WINDOW_MS;
         } catch {
-          cssSignalReady = false;
+          return false;
         }
-      }
-
-      // On-demand frame waiter with fallback watchdog
-      const awaitNextFrame = (resolve) => {
-        if (watchdogTimerId !== null) {
-          rawClearTimeout(watchdogTimerId);
-          watchdogTimerId = null;
-        }
-        if (pendingRafId !== null) {
-          rawCAF(pendingRafId);
-          pendingRafId = null;
-        }
-        pendingFrameResolve = resolve;
-        watchdogTimerId = rawSetTimeout(flushPendingFrame, WATCHDOG_TIMEOUT_MS);
-        if (cssSignalReady) {
-          frameSignalNode.onanimationiteration = flushPendingFrame;
-        } else {
-          pendingRafId = rawRAF(flushPendingFrame);
-        }
-      };
-
-      let primaryFrameGate = { resolved: true };
-      let secondaryFrameGate = { resolved: true };
-      let frameSequence = 0;
-
-      const resolveFrameGate = async (gate) => {
-        await new NativePromise(awaitNextFrame);
-        gate.resolved = true;
-        const seq = (frameSequence = (frameSequence & 1073741823) + 1);
-        gate.resolve(seq);
-        return seq;
-      };
-
-      const awaitFrameGate = async () => {
-        const pendingPrimary = !primaryFrameGate.resolved ? primaryFrameGate : null;
-        const pendingSecondary = !secondaryFrameGate.resolved ? secondaryFrameGate : null;
-        let seq = 0;
-
-        if (pendingPrimary && pendingSecondary) {
-          const seq1 = await pendingPrimary;
-          const seq2 = await pendingSecondary;
-          seq = ((seq1 - seq2) & 536870912) === 0 ? seq1 : seq2;
-        } else {
-          const nextPrimary = !pendingPrimary ? (primaryFrameGate = new DeferredPromise()) : null;
-          const nextSecondary = !pendingSecondary ? (secondaryFrameGate = new DeferredPromise()) : null;
-          if (pendingSecondary) await pendingSecondary;
-          else if (pendingPrimary) await pendingPrimary;
-          if (nextPrimary) seq = await resolveFrameGate(nextPrimary);
-          if (nextSecondary) seq = await resolveFrameGate(nextSecondary);
-        }
-        return seq;
-      };
-
-      const activeTimers = new Set();
-      activeTimers.delete = Set.prototype.delete;
-      activeTimers.add = Set.prototype.add;
-
-      const executeThrottledTimer = async (callback, cbArgs, state) => {
-        try {
-          const now = Date.now();
-          const isPlaybackActive = now - playbackHostWindow[PLAYBACK_TS_KEY] < PLAYBACK_ACTIVE_WINDOW_MS;
-          const isFrequentTimer = now - state.lastRunAt < PLAYBACK_ACTIVE_WINDOW_MS;
-
-          if (isPlaybackActive && isFrequentTimer) {
-            const id = state.timerId;
-            activeTimers.add(id);
-            const seq = await awaitFrameGate();
-            const stillActive = activeTimers.delete(id);
-            if (!stillActive || seq === state.lastFrameSeq) return;
-            state.lastFrameSeq = seq;
-          }
-          state.lastRunAt = now;
-          reflectApply(callback, targetWin, cbArgs);
-        } catch (err) {
-          rethrowAsync(err);
-        }
-      };
-
-      const createTimerWrapper = (nativeScheduler) => {
-        return function (callback, delay = 0, ...args) {
-          if (typeof callback !== 'function') return reflectApply(nativeScheduler, this, arguments);
-          const state = { lastRunAt: Date.now(), timerId: 0, lastFrameSeq: -1 };
-          state.timerId = nativeScheduler(executeThrottledTimer, delay, callback, args, state);
-          return state.timerId;
-        };
-      };
-
-      // Clear both deferred state and native timer
-      const createClearWrapper = (clearNative) => {
-        return function (timerId) {
-          if (timerId) {
-            activeTimers.delete(timerId);
-            clearNative(timerId);
-          }
-        };
-      };
-
-      const wrappedSetTimeout = createTimerWrapper(rawSetTimeout);
-      const wrappedSetInterval = createTimerWrapper(rawSetInterval);
-      const wrappedClearTimeout = createClearWrapper(rawClearTimeout);
-      const wrappedClearInterval = createClearWrapper(rawClearInterval);
-
-      try {
-        wrappedSetTimeout.toString = rawSetTimeout.toString.bind(rawSetTimeout);
-        wrappedSetInterval.toString = rawSetInterval.toString.bind(rawSetInterval);
-        wrappedClearTimeout.toString = rawClearTimeout.toString.bind(rawClearTimeout);
-        wrappedClearInterval.toString = rawClearInterval.toString.bind(rawClearInterval);
-      } catch {}
-
-      installTimerFunctions({
-        setTimeout: wrappedSetTimeout,
-        setInterval: wrappedSetInterval,
-        clearTimeout: wrappedClearTimeout,
-        clearInterval: wrappedClearInterval,
       });
     });
   }
 
   if (isYouTubeTarget() && hasGPUAcceleration()) {
     runYouTubeAnimationFrameTamer();
-  } else {
-    runWebCPUTamer();
+  } else if (window === window.top) {
+    // Ordinary child frames may never receive animation frames.
+    installScheduler(nativeApi, null);
   }
-})([
+})({
   setTimeout,
   setInterval,
   requestAnimationFrame,
   clearTimeout,
   clearInterval,
   cancelAnimationFrame,
-]);
+});
